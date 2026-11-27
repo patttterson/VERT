@@ -1,33 +1,192 @@
-import { browser } from "$app/environment";
-import { byNative, converters } from "$lib/converters";
-import { error, log } from "$lib/util/logger";
-import { VertFile } from "$lib/types";
+import {
+	byNative,
+	categories,
+	categoryByConverter,
+	converterCategories,
+	converters,
+} from "#lib/converters";
+import type { Converter } from "#lib/converters/converter.svelte";
+import { priorityFor } from "#lib/converters/priority";
+import { vertdFetch } from "#lib/converters/vertd/vertd.svelte";
+import { m } from "#lib/paraglide/messages";
+import { baseLocale, setLocale } from "#lib/paraglide/runtime";
+import { VertFile } from "#lib/types";
+import { conversionConcurrency, GB } from "#lib/util/consts";
+import { formatError } from "#lib/util/error";
+import { formatFilename } from "#lib/util/file";
+import { error, log } from "#lib/util/logger.svelte";
+import { readSettings } from "#lib/util/settings";
+import { ToastManager } from "#lib/util/toast.svelte";
+import { browser } from "$app/env";
 import { parseBlob, selectCover } from "music-metadata";
-import { writable } from "svelte/store";
-import { addDialog } from "./DialogProvider";
 import PQueue from "p-queue";
-import { getLocale, setLocale } from "$lib/paraglide/runtime";
-import { m } from "$lib/paraglide/messages";
 import sanitizeHtml from "sanitize-html";
-import { ToastManager } from "$lib/util/toast.svelte";
-import { GB } from "$lib/util/consts";
+import { get, writable } from "svelte/store";
+
+let imageFormats: Set<string> | null = null;
+const getImageFormats = (): Set<string> => {
+	imageFormats ??= new Set(
+		converters
+			.find((c) => c.name === "imagemagick")
+			?.formatStrings((f) => f.fromSupported) ?? [],
+	);
+
+	return imageFormats;
+};
+
+const zipExtension = (filename: string): string => {
+	const base = filename.replace(/\\/g, "/").split("/").pop() ?? filename;
+	const dot = base.lastIndexOf(".");
+	return dot === -1 ? "" : base.slice(dot).toLowerCase();
+};
+
+// detect a media sequence zip (frameSequence or DASH) from its members
+function detectSequenceKind(
+	filenames: string[],
+): "frameSequence" | "dash" | undefined {
+	const exts = filenames.map(zipExtension);
+
+	// DASH - an .mpd manifest, or bare .m4s/.m4d segments
+	if (exts.some((ext) => ext === ".mpd" || ext === ".m4s" || ext === ".m4d"))
+		return "dash";
+
+	// frameSequence - all files being the same image format
+	const first = exts[0];
+	if (
+		first &&
+		getImageFormats().has(first) &&
+		exts.every((ext) => ext === first)
+	)
+		return "frameSequence";
+
+	return undefined;
+}
 
 class Files {
 	public files = $state<VertFile[]>([]);
+	public queueRunning = $state(false);
+	public stopping = $state(false);
+	private queue: {
+		queue: PQueue;
+		stopped: boolean;
+		stop: () => void;
+	} | null = null;
+
+	public async remove(file: VertFile): Promise<void> {
+		this.files = this.files.filter((entry) => entry !== file);
+		await file.dispose();
+		await file.cancel();
+	}
+
+	public async removeAll(): Promise<void> {
+		await Promise.all([...this.files].map((file) => this.remove(file)));
+	}
+
+	public async clear(status: "completed" | "failed" | "all"): Promise<void> {
+		const matches = this.files.filter((file) =>
+			status === "all"
+				? true
+				: !file.processing &&
+					(status === "completed" ? !!file.result : file.failed),
+		);
+		await Promise.all(matches.map((file) => this.remove(file)));
+	}
+
+	private getRequiredConverters(file: VertFile): Converter[] {
+		if (file.isZip()) return file.converters;
+
+		const compatibleConverters = file.findConverters([file.from, file.to]);
+		const selectedConverterName = file.conversionSettings.converter;
+
+		if (!selectedConverterName) return compatibleConverters;
+
+		const selectedConverter = compatibleConverters.find(
+			(converter) => converter.name === selectedConverterName,
+		);
+
+		return selectedConverter ? [selectedConverter] : compatibleConverters;
+	}
+
+	public isReady(file: VertFile): boolean {
+		const requiredConverters = this.getRequiredConverters(file);
+		if (requiredConverters.length === 0) return false;
+
+		return (
+			!file.processing &&
+			requiredConverters.some((converter) => converter.isReady())
+		);
+	}
+
+	// preload first required converter when added to list (or changing format)
+	public preloadConverters(file: VertFile): void {
+		const [preferred] = this.getRequiredConverters(file);
+		void preferred?.init();
+	}
+
+	// for frame sequences, toggle between video engines when on, per-image engines when off.
+	public syncSequenceConverters(file: VertFile): void {
+		if (file.sequenceKind !== "frameSequence") return;
+
+		const sequenceMode = file.conversionSettings.imageSequence === true;
+		const candidates = sequenceMode
+			? converters.filter(
+					(c) => c.name === "ffmpeg-video" || c.name === "vertd",
+				)
+			: converters;
+
+		file.converters = candidates;
+
+		const current = file.conversionSettings.converter;
+		if (current && candidates.some((c) => c.name === current)) return;
+
+		const fallback = sequenceMode
+			? !file.isLarge() &&
+				candidates.some((c) => c.name === "ffmpeg-video")
+				? "ffmpeg-video"
+				: (candidates.find((c) => c.name === "vertd")?.name ??
+					candidates[0]?.name)
+			: ([...candidates].sort(
+					(a, b) =>
+						priorityFor(
+							b.name,
+							file.archiveFormats?.[0] ?? file.from,
+						) -
+						priorityFor(
+							a.name,
+							file.archiveFormats?.[0] ?? file.from,
+						),
+				)[0]?.name ?? candidates[0]?.name);
+
+		if (fallback) {
+			file.conversionSettings = {
+				...file.conversionSettings,
+				converter: fallback,
+			};
+			void candidates.find((c) => c.name === fallback)?.init();
+		}
+	}
 
 	public requiredConverters = $derived(
-		Array.from(new Set(files.files.map((f) => f.converters).flat())),
+		Array.from(
+			new Set(
+				this.files.flatMap((file) => this.getRequiredConverters(file)),
+			),
+		),
 	);
 
 	public ready = $derived(
 		this.files.length === 0
 			? false
-			: this.requiredConverters.every((f) => f?.status === "ready") &&
-					this.files.every((f) => !f.processing),
+			: this.files.some((file) => this.isReady(file)),
 	);
-	public results = $derived(
-		this.files.length === 0 ? false : this.files.every((f) => f.result),
+
+	public allReady = $derived(
+		this.files.length === 0
+			? false
+			: this.files.every((file) => this.isReady(file)),
 	);
+
+	public results = $derived(this.files.some((file) => file.result));
 
 	private thumbnailQueue = new PQueue({
 		concurrency: browser ? navigator.hardwareConcurrency || 4 : 4,
@@ -35,18 +194,25 @@ class Files {
 
 	private _addThumbnail = async (file: VertFile) => {
 		this.thumbnailQueue.add(async () => {
+			// for now only ffmpeg are "real" audio files that music-metadata can read
 			const isAudio = converters
-				.find((c) => c.name === "ffmpeg")
-				?.supportedFormats.filter((f) => f.isNative)
-				.map((f) => f.name)
-				?.includes(file.from.toLowerCase());
+				.filter((c) => c.name === "ffmpeg")
+				.flatMap((c) =>
+					c.supportedFormats
+						.filter((f) => f.isNative)
+						.map((f) => f.name),
+				)
+				.includes(file.from.toLowerCase());
 			const isVideo = converters
-				.find((c) => c.name === "vertd")
+				.find((c) => converterCategories.video.includes(c.name))
 				?.supportedFormats.filter((f) => f.isNative)
 				.map((f) => f.name)
 				?.includes(file.from.toLowerCase());
 
 			try {
+				if (file.blobUrl?.startsWith("blob:"))
+					URL.revokeObjectURL(file.blobUrl);
+
 				if (isAudio) {
 					// try to get the thumbnail from the audio via music-metadata
 					const { common } = await parseBlob(file.file, {
@@ -54,11 +220,8 @@ class Files {
 					});
 					const cover = selectCover(common.picture);
 					if (cover) {
-						const arrayBuffer =
-							cover.data.buffer instanceof ArrayBuffer
-								? cover.data.buffer
-								: new Uint8Array(cover.data).buffer;
-						const blob = new Blob([new Uint8Array(arrayBuffer)], {
+						const coverData = new Uint8Array(cover.data);
+						const blob = new Blob([coverData.buffer], {
 							type: cover.format,
 						});
 						file.blobUrl = URL.createObjectURL(blob);
@@ -90,83 +253,112 @@ class Files {
 		const mediaElement = isVideo
 			? document.createElement("video")
 			: new Image();
-		mediaElement.src = URL.createObjectURL(file);
+		const mediaUrl = URL.createObjectURL(file);
+		mediaElement.src = mediaUrl;
 
-		await new Promise((resolve, reject) => {
-			if (isVideo) {
-				const video = mediaElement as HTMLVideoElement;
-				// seek to 10% of video time or 2 seconds in
-				video.onloadeddata = () => {
-					const seekTime = Math.min(video.duration * 0.1, 2);
-					video.currentTime = seekTime;
-				};
-				video.onseeked = resolve;
-				video.onerror = reject;
-			} else {
-				(mediaElement as HTMLImageElement).onload = resolve;
-				(mediaElement as HTMLImageElement).onerror = reject;
-			}
-		});
-
-		const canvas = document.createElement("canvas");
-		const ctx = canvas.getContext("2d");
-		if (!ctx) return undefined;
-
-		const width = isVideo
-			? (mediaElement as HTMLVideoElement).videoWidth
-			: (mediaElement as HTMLImageElement).width;
-		const height = isVideo
-			? (mediaElement as HTMLVideoElement).videoHeight
-			: (mediaElement as HTMLImageElement).height;
-
-		const scale = Math.max(maxSize / width, maxSize / height);
-		canvas.width = width * scale;
-		canvas.height = height * scale;
-		ctx.drawImage(mediaElement, 0, 0, canvas.width, canvas.height);
-
-		// check if completely transparent
-		const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-		const isTransparent = Array.from(imageData.data).every((value, index) => {
-			return (index + 1) % 4 !== 0 || value === 0;
-		});
-		if (isTransparent) {
-			canvas.remove();
-			return undefined;
-		}
-
-		const url = canvas.toDataURL();
-		canvas.remove();
-		return url;
-	}
-
-	private async _handleZipFile(file: File): Promise<void> {
 		try {
-			log(["files"], `extracting zip file: ${file.name}`);
-			ToastManager.add({
-				type: "info",
-				message: m["convert.archive_file.extracting"]({
-					filename: file.name,
-				}),
+			await new Promise((resolve, reject) => {
+				if (isVideo) {
+					const video = mediaElement as HTMLVideoElement;
+					// seek to 10% of video time or 2 seconds in
+					video.onloadeddata = () => {
+						const seekTime = Math.min(video.duration * 0.1, 2);
+						video.currentTime = seekTime;
+					};
+					video.onseeked = resolve;
+					video.onerror = reject;
+				} else {
+					(mediaElement as HTMLImageElement).onload = resolve;
+					(mediaElement as HTMLImageElement).onerror = reject;
+				}
 			});
 
-			const { extractZip } = await import("$lib/util/zip");
+			const canvas = document.createElement("canvas");
+			const ctx = canvas.getContext("2d");
+			if (!ctx) return undefined;
+
+			const width = isVideo
+				? (mediaElement as HTMLVideoElement).videoWidth
+				: (mediaElement as HTMLImageElement).width;
+			const height = isVideo
+				? (mediaElement as HTMLVideoElement).videoHeight
+				: (mediaElement as HTMLImageElement).height;
+
+			const scale = Math.max(maxSize / width, maxSize / height);
+			canvas.width = width * scale;
+			canvas.height = height * scale;
+			ctx.drawImage(mediaElement, 0, 0, canvas.width, canvas.height);
+
+			// check if completely transparent
+			const imageData = ctx.getImageData(
+				0,
+				0,
+				canvas.width,
+				canvas.height,
+			);
+			const isTransparent = Array.from(imageData.data).every(
+				(value, index) => {
+					return (index + 1) % 4 !== 0 || value === 0;
+				},
+			);
+			if (isTransparent) {
+				canvas.remove();
+				return undefined;
+			}
+
+			const url = canvas.toDataURL();
+			canvas.remove();
+			return url;
+		} finally {
+			URL.revokeObjectURL(mediaUrl);
+		}
+	}
+
+	private async _handleZipFile(input: VertFile): Promise<void> {
+		const file = input.file;
+		try {
+			log(["files"], `extracting zip file: ${file.name}`);
+
+			const { extractZip } = await import("#lib/util/file");
 			const entries = await extractZip(file);
 
 			const totalEntries = entries.length;
 			log(["files"], `extracted ${totalEntries} files from zip`);
 
+			const sequenceKind = detectSequenceKind(
+				entries.map((entry) => entry.filename),
+			);
+
+			if (sequenceKind === "dash") {
+				await this._handleDashZip(input);
+				return;
+			}
+
+			if (sequenceKind === "frameSequence")
+				input.sequenceKind = "frameSequence";
+
 			// check if all files in zip use the same converter and are compatible
+			// eslint-disable-next-line svelte/prefer-svelte-reactivity
 			const convertersUsed = new Set<string>();
 			let incompatibleFiles = false;
+			const archiveFiles: VertFile[] = [];
 
-			for (const { filename } of entries) {
-				const format = "." + filename.split(".").pop()?.toLowerCase();
+			for (const { filename, data } of entries) {
+				const member = new VertFile(
+					new File([new Uint8Array(data)], filename, {
+						type: "application/octet-stream",
+					}),
+					".zip",
+				);
+				await member.checkFileType();
+				archiveFiles.push(member);
+				const format = member.from;
 				if (!format || format === ".zip") {
 					incompatibleFiles = true;
 					continue;
 				}
 
-				const converter = converters
+				const converter = [...converters]
 					.sort(byNative(format))
 					.find((c) => c.formatStrings().includes(format));
 
@@ -184,24 +376,56 @@ class Files {
 
 			if (canConvertAsOne) {
 				// all files use same converter - add zip as a single VertFile file
-				const vf = new VertFile(file, ".zip");
-				vf.converters = converters.filter(
-					(c) => c.name === Array.from(convertersUsed)[0],
-				);
-
-				const converterName = vf.converters[0].name;
-				const type =
-					converterName === "imagemagick"
-						? "image"
-						: converterName === "ffmpeg"
-							? "audio"
-							: converterName === "pandoc"
-								? "doc"
-								: "video";
+				const vf = input;
+				vf.to = ".zip";
+				vf.archiveFormats = archiveFiles.map((member) => member.from);
+				const mainConverter = Array.from(convertersUsed)[0];
+				vf.converters =
+					vf.sequenceKind === "frameSequence"
+						? vf.conversionSettings.imageSequence
+							? converters.filter(
+									(c) =>
+										c.name === "ffmpeg-video" ||
+										c.name === "vertd",
+								)
+							: converters
+						: converters.filter((c) => c.name === mainConverter);
 
 				this.files.push(vf);
 				this._addThumbnail(vf);
 
+				// TODO: this is weird, we rely on conversionSettings for the right converter but zip archives obv dont have settings to change
+				let defaultConverter: string;
+				if (
+					vf.sequenceKind === "frameSequence" &&
+					vf.conversionSettings.imageSequence
+				) {
+					// sequence mode prefers local ffmpeg, then falls back to vertd
+					const has = (name: string) =>
+						vf.converters.some((c) => c.name === name);
+					defaultConverter =
+						!vf.isLarge() && has("ffmpeg-video")
+							? "ffmpeg-video"
+							: has("vertd")
+								? "vertd"
+								: vf.converters[0].name;
+				} else {
+					// pick first inner format (if multiple) for priority check, since all files should be compatible with the same converter
+					const inner = vf.archiveFormats?.[0] ?? vf.from;
+					defaultConverter =
+						[...vf.converters].sort(
+							(a, b) =>
+								priorityFor(b.name, inner) -
+								priorityFor(a.name, inner),
+						)[0]?.name ?? vf.converters[0].name;
+				}
+				vf.conversionSettings = {
+					...vf.conversionSettings,
+					converter: defaultConverter,
+				};
+				this.preloadConverters(vf);
+
+				const type = categoryByConverter[mainConverter] ?? "video";
 				ToastManager.add({
 					type: "success",
 					message: m["convert.archive_file.detected"]({
@@ -211,12 +435,9 @@ class Files {
 				});
 			} else {
 				// mixed converters/incompatible files - extract all individually
-				for (const { filename, data } of entries) {
-					this._add(
-						new File([new Uint8Array(data)], filename, {
-							type: "application/octet-stream",
-						}),
-					);
+				for (const file of archiveFiles) {
+					file.to = file.from;
+					await this._add(file);
 				}
 
 				ToastManager.add({
@@ -234,63 +455,118 @@ class Files {
 		}
 	}
 
-	private _warningShown = false;
+	private async _handleDashZip(input: VertFile): Promise<void> {
+		const vertd = converters.find((c) => c.name === "vertd");
+		if (!vertd) {
+			throw new Error(
+				"DASH media sequences require the vertd server, which is unavailable",
+			);
+		}
+
+		input.sequenceKind = "dash";
+		input.archiveFormats = [input.from];
+		input.converters = [vertd];
+		input.conversionSettings = {
+			...input.conversionSettings,
+			converter: "vertd",
+			imageSequence: true,
+		};
+
+		this.files.push(input);
+		this._addThumbnail(input);
+		this.preloadConverters(input);
+
+		log(["files"], `detected dash media sequence in ${input.name}`);
+		ToastManager.add({
+			type: "success",
+			message: m["convert.archive_file.detected"]({
+				type: m["convert.archive_file.video"](),
+				filename: input.name,
+			}),
+		});
+		ToastManager.add({
+			type: "success",
+			message: m["convert.archive_file.detected_sequence"]({
+				sequence: m["convert.archive_file.sequence_dash"](),
+				filename: input.name,
+			}),
+		});
+	}
+
 	private async _add(file: VertFile | File) {
+		const input =
+			file instanceof VertFile ? file : new VertFile(file, ".zip");
+		await input.checkFileType();
+		// if zip, extract and add contents
+		const isZip = input.from === ".zip";
+		if (isZip && !input.archiveFormats) {
+			try {
+				await this._handleZipFile(input);
+			} catch (err) {
+				error(["files"], `error extracting zip file: ${err}`);
+				ToastManager.add({
+					type: "error",
+					message: m["convert.archive_file.extract_error"]({
+						filename: input.file.name,
+						error: formatError(err),
+					}),
+				});
+			}
+			return;
+		}
 		if (file instanceof VertFile) {
 			this.files.push(file);
 			this._addThumbnail(file);
+			this.preloadConverters(file);
 		} else {
-			// if zip, extract and add contents
-			const isZip =
-				file.name.toLowerCase().endsWith(".zip") ||
-				file.type === "application/zip" ||
-				file.type === "application/x-zip-compressed";
-
-			if (isZip) {
-				try {
-					await this._handleZipFile(file);
-					return;
-				} catch (err) {
-					error(["files"], `error extracting zip file: ${err}`);
-					ToastManager.add({
-						type: "error",
-						message: m["convert.archive_file.extract_error"]({
-							filename: file.name,
-							error: String(err),
-						}),
-					});
-					return;
-				}
-			}
-
 			// regular files
-			const format = "." + file.name.split(".").pop()?.toLowerCase();
+			const format = input.from;
 			if (!format) {
 				log(["files"], `no extension found for ${file.name}`);
 				return;
 			}
-			const converter = converters
+			const converter = [...converters]
 				.sort(byNative(format))
-				.find((converter) => converter.formatStrings().includes(format));
+				.find((converter) =>
+					converter.formatStrings().includes(format),
+				);
 			if (!converter) {
 				log(["files"], `no converter found for ${file.name}`);
-				this.files.push(new VertFile(file, format));
+				input.to = format;
+				this.files.push(input);
 				return;
 			}
-			const to = converter.formatStrings().find((f) => f !== format);
+			const category = input.isAnimatedImage
+				? "video"
+				: Object.keys(categories).find((name) =>
+						categories[name].formats.includes(format),
+					);
+			// first format (in category order) the file can actually convert to
+			const candidates = category
+				? categories[category].formats
+				: converter.formatStrings();
+			const to = candidates.find(
+				(f) => f !== format && input.hasAvailableConverter(format, f),
+			);
 			if (!to) {
 				log(["files"], `no output format found for ${file.name}`);
 				return;
 			}
-			const vf = new VertFile(file, to);
+			const vf = input;
+			vf.to = to;
 			this.files.push(vf);
 			this._addThumbnail(vf);
+			this.preloadConverters(vf);
 
 			const convName = converter.name;
-			if (file.size > MAX_ARRAY_BUFFER_SIZE && convName === "vertd") {
+			if (
+				file.size > MAX_ARRAY_BUFFER_SIZE &&
+				converterCategories.video.includes(convName)
+			) {
 				ToastManager.add({
 					type: "warning",
 					message: m["convert.large_file_warning"]({
+						filename: file.name,
 						limit: (MAX_ARRAY_BUFFER_SIZE / GB).toFixed(2),
 					}),
 					durations: {
@@ -298,37 +574,20 @@ class Files {
 					},
 				});
 			}
-
-			const isVideo = convName === "vertd";
-			const acceptedExternalWarning =
-				localStorage.getItem("acceptedExternalWarning") === "true";
-			if (isVideo && !acceptedExternalWarning && !this._warningShown) {
-				this._warningShown = true;
-				const title = m["convert.external_warning.title"]();
-				const message = m["convert.external_warning.text"]();
-				const buttons = [
-					{
-						text: m["convert.external_warning.no"](),
-						action: () => {
-							this.files = [
-								...this.files.filter(
-									(f) => !f.converters.map((c) => c.name).includes("vertd"),
-								),
-							];
-							this._warningShown = false;
-						},
-					},
-					{
-						text: m["convert.external_warning.yes"](),
-						action: () => {
-							localStorage.setItem("acceptedExternalWarning", "true");
-							this._warningShown = false;
-						},
-					},
-				];
-				addDialog(title, message, buttons, "warning");
-			}
 		}
+	}
+
+	private addFile(input: VertFile | File): Promise<void> {
+		return this._add(input).catch((err) => {
+			error(["files"], `error adding file ${input.name}: ${err}`);
+			ToastManager.add({
+				type: "error",
+				message: m["workers.errors.general"]({
+					file: input.name,
+					message: formatError(err),
+				}),
+			});
+		});
 	}
 
 	public add(file: VertFile | null | undefined): void;
@@ -337,65 +596,178 @@ class Files {
 	public add(file: VertFile[] | null | undefined): void;
 	public add(file: FileList | null | undefined): void;
 	public add(
-		file: VertFile | File | VertFile[] | File[] | FileList | null | undefined,
+		file:
+			VertFile | File | VertFile[] | File[] | FileList | null | undefined,
 	) {
 		if (!file) return;
 		if (Array.isArray(file) || file instanceof FileList) {
-			for (const f of file) {
-				this._add(f);
-			}
+			for (const f of file) void this.addFile(f);
 		} else {
-			this._add(file);
+			void this.addFile(file);
+		}
+	}
+
+	// like add(), but resolves once all files have finished being added
+	public addAsync(file: VertFile | null | undefined): Promise<void>;
+	public addAsync(file: File | null | undefined): Promise<void>;
+	public addAsync(file: File[] | null | undefined): Promise<void>;
+	public addAsync(file: VertFile[] | null | undefined): Promise<void>;
+	public addAsync(file: FileList | null | undefined): Promise<void>;
+	public async addAsync(
+		file:
+			VertFile | File | VertFile[] | File[] | FileList | null | undefined,
+	) {
+		if (!file) return;
+		if (Array.isArray(file)) {
+			await Promise.all(file.map((f) => this.addFile(f)));
+		} else if (file instanceof FileList) {
+			await Promise.all(Array.from(file).map((f) => this.addFile(f)));
+		} else {
+			await this.addFile(file);
 		}
 	}
 
 	public async convertAll() {
-		const promiseFns = this.files.map((f) => () => f.convert());
-		const coreCount = navigator.hardwareConcurrency || 4;
-		const queue = new PQueue({ concurrency: coreCount });
-		await Promise.all(promiseFns.map((fn) => queue.add(fn)));
+		if (this.queueRunning || this.stopping) return;
+
+		const inputs = [...this.files];
+		let stop = () => {};
+		const stopped = new Promise<void>((resolve) => {
+			stop = resolve;
+		});
+		const queue = {
+			queue: new PQueue({ concurrency: conversionConcurrency() }),
+			stopped: false,
+			stop,
+		};
+
+		this.queue = queue;
+		this.queueRunning = true;
+		try {
+			const results = await Promise.allSettled(
+				inputs.map((file) =>
+					queue.queue.add(async () => {
+						if (queue.stopped || !this.files.includes(file)) return;
+						await Promise.race([file.convert(), stopped]);
+					}),
+				),
+			);
+			for (const [index, result] of results.entries()) {
+				if (result.status === "rejected")
+					error(
+						["files", "convert"],
+						`batch conversion failed for file ${index + 1} (${inputs[index].name}): ${result.reason}`,
+					);
+			}
+		} finally {
+			this.queue = null;
+			this.queueRunning = false;
+		}
+	}
+
+	public async stopConversions(): Promise<void> {
+		if (this.stopping) return;
+
+		this.stopping = true;
+		const queue = this.queue;
+		if (queue) {
+			queue.stopped = true;
+			queue.queue.pause();
+		}
+
+		try {
+			await Promise.all(this.files.map((file) => file.cancel()));
+			queue?.stop();
+			queue?.queue.start();
+			await queue?.queue.onIdle();
+			log(["files", "convert"], `stopped batch conversions`);
+		} catch (err) {
+			error(
+				["files", "convert"],
+				`error stopping batch: ${formatError(err)}`,
+			);
+			ToastManager.add({ type: "error", message: formatError(err) });
+		} finally {
+			queue?.stop();
+			queue?.queue.start();
+			this.stopping = false;
+		}
 	}
 
 	public async downloadAll() {
-		if (files.files.length === 0) return;
+		const completed = this.files.filter((file) => file.result);
+		if (completed.length === 0) return;
+
 		// eslint-disable-next-line @typescript-eslint/no-explicit-any
 		const dlFiles: any[] = [];
-		for (let i = 0; i < files.files.length; i++) {
-			const file = files.files[i];
+		const filenames: string[] = [];
+
+		for (let i = 0; i < completed.length; i++) {
+			const file = completed[i];
 			const result = file.result;
 
 			if (!result) {
-				error(["files"], "No result found");
+				error(["files"], "no result found");
 				continue;
 			}
 
 			let to = result.to;
 			if (!to.startsWith(".")) to = `.${to}`;
 
+			filenames.push(file.file.name.replace(/\.[^/.]+$/, "") + to);
+		}
+
+		let totalSize = 0;
+
+		for (let i = 0; i < completed.length; i++) {
+			const file = completed[i];
+			const result = file.result;
+
+			if (!result) continue;
+
+			let filename = filenames[i];
+
+			// check if this filename appears more than once
+			const isDuplicate =
+				filenames.filter((name) => name === filename).length > 1;
+			if (isDuplicate) {
+				const nameParts = filename.lastIndexOf(".");
+				const nameWithoutExt = filename.substring(0, nameParts);
+				const ext = filename.substring(nameParts);
+				filename = `${nameWithoutExt} (${i + 1})${ext}`;
+			}
+
+			totalSize += result.file.size;
 			dlFiles.push({
-				name: file.file.name.replace(/\.[^/.]+$/, "") + to,
+				name: filename,
 				lastModified: Date.now(),
-				input: await result.file.arrayBuffer(),
+				input: result.file.stream(),
 			});
 		}
+
 		const { downloadZip } = await import("client-zip");
+		const size = (totalSize / (1024 * 1024)).toFixed(2);
+		log(
+			["files"],
+			`adding ${dlFiles.length} files into zip (size: ${size}MB)...`,
+		);
+		ToastManager.add({
+			type: "info",
+			message: m["convert.panel.download_all_toast"]({
+				count: dlFiles.length,
+				size,
+			}),
+		});
 		const blob = await downloadZip(dlFiles, "converted.zip").blob();
+
 		const url = URL.createObjectURL(blob);
 
-		const settings = JSON.parse(localStorage.getItem("settings") ?? "{}");
+		const settings = readSettings<{ filenameFormat?: string }>();
 		const filenameFormat = settings.filenameFormat || "VERT_%name%";
-
-		const format = (name: string) => {
-			const date = new Date().toISOString();
-			return name
-				.replace(/%date%/g, date)
-				.replace(/%name%/g, "Multi")
-				.replace(/%extension%/g, "");
-		};
 
 		const a = document.createElement("a");
 		a.href = url;
-		a.download = `${format(filenameFormat)}.zip`;
+		a.download = `${formatFilename(filenameFormat, "Multi")}.zip`;
 		a.click();
 		URL.revokeObjectURL(url);
 		a.remove();
@@ -433,11 +805,14 @@ export const goingLeft = writable(false);
 export const dropping = writable(false);
 export const vertdLoaded = writable(false);
 export const dropdownStates = writable<Record<string, string>>({});
+export const fileSettings = $state(writable<VertFile | undefined | null>(null)); // undefined = all files, null = hidden
 
 export const isMobile = writable(false);
 export const effects = writable(true);
 export const theme = writable<"light" | "dark">("light");
-export const locale = writable(getLocale());
+// start at the prerendered locale so +layout's {#key $locale} re-renders once the client
+// locale is applied on mount ({@html} content is not updated during hydration)
+export const locale = writable(baseLocale);
 export const availableLocales = {
 	en: "English",
 	es: "Español",
@@ -450,6 +825,9 @@ export const availableLocales = {
 	tr: "Türkçe",
 	ja: "日本語",
 	ko: "한국어",
+	pl: "Polski",
+	cs: "Čeština",
+	no: "Norsk",
 	el: "Ελληνικά",
 	"zh-Hans": "简体中文",
 	"zh-Hant": "繁體中文",
@@ -463,7 +841,6 @@ export function updateLocale(newLocale: string) {
 	localStorage.setItem("locale", newLocale);
 	// @ts-expect-error shush
 	setLocale(newLocale, { reload: false });
-	// @ts-expect-error shush
 	locale.set(newLocale);
 }
 
@@ -547,11 +924,25 @@ function findFirstPositive(
 export const getMaxArrayBufferSize = (): number => {
 	if (typeof window === "undefined") return 2 * GB; // default for SSR
 
+	// lmao uh mobile devices definitely have a much lower limit and using binary search here
+	// was causing crashes especially on iOS, so just return 2GB to be safe :p
+	if (get(isMobile)) {
+		log(
+			["converters"],
+			`mobile device likely detected, using 2GB fallback for max ArrayBuffer size`,
+		);
+		// don't save to localStorage, since it can always be a false positive or the user's browser window is simply just small
+		return 2 * GB;
+	}
+
 	// check cache first
 	const cached = localStorage.getItem("maxArrayBufferSize");
 	if (cached) {
 		const parsed = Number(cached);
-		log(["converters"], `using cached max ArrayBuffer size: ${parsed} bytes`);
+		log(
+			["converters"],
+			`using cached max ArrayBuffer size: ${parsed} bytes`,
+		);
 		if (!isNaN(parsed) && parsed > 0) return parsed;
 	}
 
@@ -573,3 +964,26 @@ export const getMaxArrayBufferSize = (): number => {
 };
 
 export const MAX_ARRAY_BUFFER_SIZE = getMaxArrayBufferSize();
+
+export const getVertdLimit = async (
+	baseUrl?: string,
+): Promise<number | null> => {
+	try {
+		const limit = await vertdFetch(
+			"/api/size_limit",
+			{
+				method: "GET",
+			},
+			undefined,
+			baseUrl,
+		);
+		const parsed = Number(limit);
+		if (!Number.isFinite(parsed) || parsed <= 0) return null;
+
+		log(["vertd"], `fetched vertd size limit: ${parsed} bytes`);
+		return parsed;
+	} catch (e) {
+		error(["vertd"], `failed to fetch vertd size limit: ${e}`);
+		return null;
+	}
+};

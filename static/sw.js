@@ -1,15 +1,18 @@
-const CACHE_NAME = "vert-wasm-cache-v2"; // updated when workers update
+const CACHE_NAME = "vert-wasm-cache-v7"; // updated when workers update
+
+let coepCredentialless = false;
 
 const WASM_FILES = [
-	"/pandoc.wasm",
-	"https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm/ffmpeg-core.js",
-	"https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm/ffmpeg-core.wasm",
+	// any static wasm files that should be cached
 ];
 
 const WASM_URL_PATTERNS = [
 	/\/src\/lib\/workers\/.*\.js$/, // dev mode worker files
 	/\/assets\/.*worker.*\.js$/, // prod worker files
 	/magick.*\.wasm$/, // magick-wasm (unneeded?)
+	/vips.*\.wasm$/, // wasm-vips (main + dynamic libs)
+	/pandoc.*\.wasm$/, // pandoc-wasm
+	/\/ffmpeg-core[^/]*\.(js|wasm)$/, // ffmpeg wasm core
 ];
 
 function shouldCacheUrl(url) {
@@ -24,10 +27,94 @@ function shouldCacheUrl(url) {
 	);
 }
 
-self.addEventListener("install", (event) => {
+const REVALIDATE_URLS = WASM_FILES.filter((file) => file.startsWith("/"));
+
+function shouldRevalidate(url) {
+	const urlObj = new URL(url);
+	return REVALIDATE_URLS.includes(urlObj.pathname);
+}
+
+// compare the headers nginx/browsers send for static files so we only rewrite the cache when the file changed
+function cacheSignature(response) {
+	return (
+		response.headers.get("etag") ||
+		response.headers.get("last-modified") ||
+		response.headers.get("content-length") ||
+		""
+	);
+}
+
+async function revalidate(request) {
+	try {
+		const cache = await caches.open(CACHE_NAME);
+		const cached = await cache.match(request);
+		if (!cached) return;
+
+		const response = await fetch(request, { cache: "no-cache" });
+		// 304 or any non-2xx means the cached copy is still current
+		if (!response.ok) return;
+
+		const signature = cacheSignature(response);
+		const cachedSignature = cacheSignature(cached);
+
+		if (!signature || signature !== cachedSignature) {
+			await cache.put(request, response);
+			console.log("[SW] revalidated and updated:", request.url);
+		}
+	} catch (err) {
+		console.warn("[SW] revalidation failed:", request.url, err);
+	}
+}
+
+// add COOP/COEP headers to requests so we are cross-origin isolated, needed for SharedArrayBuffer
+function withCrossOriginIsolation(response) {
+	if (response.status === 0) return response;
+
+	const headers = new Headers(response.headers);
+	headers.set(
+		"Cross-Origin-Embedder-Policy",
+		coepCredentialless ? "credentialless" : "require-corp",
+	);
+	if (!coepCredentialless)
+		headers.set("Cross-Origin-Resource-Policy", "cross-origin");
+	headers.set("Cross-Origin-Opener-Policy", "same-origin");
+
+	return new Response(response.body, {
+		status: response.status,
+		statusText: response.statusText,
+		headers,
+	});
+}
+
+// fetch a cacheable url, storing a copy on success
+async function fetchAndCache(request) {
+	const response = await fetch(request);
+
+	if (!response.ok) {
+		console.warn(
+			"[SW] not caching failed response:",
+			response.status,
+			request.url,
+		);
+		return response;
+	}
+
+	const responseToCache = response.clone();
+	caches
+		.open(CACHE_NAME)
+		.then((cache) => cache.put(request, responseToCache))
+		.then(() => console.log("[SW] cached successfully:", request.url))
+		.catch((err) =>
+			console.warn("[SW] failed to cache:", request.url, err),
+		);
+
+	return response;
+}
+
+self.addEventListener("install", (e) => {
 	console.log("[SW] installing service worker");
 
-	event.waitUntil(
+	e.waitUntil(
 		caches.open(CACHE_NAME).then((cache) => {
 			const staticFiles = WASM_FILES.filter((file) =>
 				file.startsWith("/"),
@@ -44,8 +131,8 @@ self.addEventListener("install", (event) => {
 	self.skipWaiting();
 });
 
-self.addEventListener("activate", (event) => {
-	event.waitUntil(
+self.addEventListener("activate", (e) => {
+	e.waitUntil(
 		caches
 			.keys()
 			.then((cacheNames) => {
@@ -67,68 +154,55 @@ self.addEventListener("activate", (event) => {
 	);
 });
 
-self.addEventListener("fetch", (event) => {
-	const request = event.request;
+self.addEventListener("fetch", (e) => {
+	const r = e.request;
 
-	if (!shouldCacheUrl(request.url)) {
-		return; // Let the request go through normally if not a target URL
-	}
+	if (r.cache === "only-if-cached" && r.mode !== "same-origin") return;
 
-    // else intercept request
-	event.respondWith(
-		caches.match(request).then((cachedResponse) => {
-			if (cachedResponse) {
-				console.log("[SW] serving from cache:", request.url);
-				return cachedResponse;
-			}
+	const request =
+		coepCredentialless && r.mode === "no-cors"
+			? new Request(r, { credentials: "omit" })
+			: r;
 
-			console.log("[SW] fetching and caching:", request.url);
-			return fetch(request)
-				.then((response) => {
-					if (!response.ok) {
-						console.warn(
-							"[SW] not caching failed response:",
-							response.status,
-							request.url,
-						);
-						return response;
+	const caching = shouldCacheUrl(request.url);
+	const revalidateInBackground = shouldRevalidate(request.url);
+
+	e.respondWith(
+		(caching
+			? caches.match(request).then((cachedResponse) => {
+					if (cachedResponse) {
+						console.log("[SW] serving from cache:", request.url);
+						return cachedResponse;
 					}
-
-					const responseToCache = response.clone();
-					caches.open(CACHE_NAME).then((cache) => {
-						cache
-							.put(request, responseToCache)
-							.then(() => {
-								console.log(
-									"[SW] cached successfully:",
-									request.url,
-								);
-							})
-							.catch((err) => {
-								console.warn(
-									"[SW] failed to cache:",
-									request.url,
-									err,
-								);
-							});
-					});
-
-					return response;
+					console.log("[SW] fetching and caching:", request.url);
+					return fetchAndCache(request);
 				})
-				.catch((err) => {
-					console.error("[SW] fetch failed for:", request.url, err);
-					throw err;
-				});
-		}),
+			: fetch(request)
+		)
+			.then(withCrossOriginIsolation)
+			.catch((err) => {
+				console.error("[SW] fetch failed for:", request.url, err);
+				throw err;
+			}),
 	);
+
+	// refresh same-origin wasm in the background so a redeploy is picked up, even while the cached copy is served
+	if (revalidateInBackground) e.waitUntil(revalidate(request));
 });
 
-self.addEventListener("message", (event) => {
-    if (!event.data) return;
-    const type = event.data.type;
+self.addEventListener("message", (e) => {
+	if (!e.data) return;
+	const type = e.data.type;
+	const port = e.ports?.[0];
+
+	if (type === "coepCredentialless") {
+		coepCredentialless = e.data.value === true;
+		return;
+	}
 
 	if (type === "GET_CACHE_INFO") {
-		event.waitUntil(
+		if (!port) return;
+		e.waitUntil(
 			caches.open(CACHE_NAME).then(async (cache) => {
 				const keys = await cache.keys();
 				let totalSize = 0;
@@ -159,7 +233,7 @@ self.addEventListener("message", (event) => {
 					}
 				}
 
-				event.ports[0].postMessage({
+				port.postMessage({
 					totalSize,
 					fileCount: files.length,
 					files,
@@ -169,7 +243,8 @@ self.addEventListener("message", (event) => {
 	}
 
 	if (type === "CLEAR_CACHE") {
-		event.waitUntil(
+		if (!port) return;
+		e.waitUntil(
 			caches
 				.delete(CACHE_NAME)
 				.then(() => {
@@ -177,11 +252,11 @@ self.addEventListener("message", (event) => {
 					return caches.open(CACHE_NAME);
 				})
 				.then(() => {
-					event.ports[0].postMessage({ success: true });
+					port.postMessage({ success: true });
 				})
 				.catch((err) => {
 					console.error("[SW] failed to clear cache:", err);
-					event.ports[0].postMessage({
+					port.postMessage({
 						success: false,
 						error: err.message,
 					});

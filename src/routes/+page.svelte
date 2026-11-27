@@ -1,18 +1,24 @@
 <script lang="ts">
-	import Uploader from "$lib/components/functional/Uploader.svelte";
-	import Tooltip from "$lib/components/visual/Tooltip.svelte";
-	import { converters } from "$lib/converters";
-	import { vertdLoaded } from "$lib/store/index.svelte";
+	import Uploader from "#lib/components/functional/Uploader.svelte";
+	import Tooltip from "#lib/components/visual/Tooltip.svelte";
+	import { converters, categoryStatus } from "#lib/converters";
+	import { vertdLoaded } from "#lib/store/index.svelte";
 	import clsx from "clsx";
-	import { AudioLines, BookText, Check, Film, Image } from "lucide-svelte";
-	import { m } from "$lib/paraglide/messages";
+	import {
+		AudioLinesIcon,
+		BookTextIcon,
+		CheckIcon,
+		FilmIcon,
+		ImageIcon,
+	} from "@lucide/svelte";
+	import { m } from "#lib/paraglide/messages";
 	import { OverlayScrollbarsComponent } from "overlayscrollbars-svelte";
-	import { browser } from "$app/environment";
+	import { browser } from "$app/env";
 	import "overlayscrollbars/overlayscrollbars.css";
 	import { onMount } from "svelte";
-	import type { WorkerStatus } from "$lib/converters/converter.svelte";
-	import { sanitize } from "$lib/store/index.svelte";
-	import { DISABLE_ALL_EXTERNAL_REQUESTS } from "$lib/util/consts";
+	import type { WorkerStatus } from "#lib/converters/converter.svelte";
+	import { sanitize } from "#lib/store/index.svelte";
+	import { DISABLE_ALL_EXTERNAL_REQUESTS } from "#lib/util/consts";
 
 	const getSupportedFormats = (name: string) =>
 		converters
@@ -23,10 +29,24 @@
 			)
 			.join(", ") || "none";
 
+	const getImageFormats = () =>
+		Array.from(
+			new Set(
+				converters
+					.filter((c) => ["imagemagick", "libvips"].includes(c.name))
+					.flatMap((c) =>
+						c.supportedFormats.map(
+							(f) =>
+								`${f.name}${f.fromSupported && f.toSupported ? "" : "*"}`,
+						),
+					),
+			),
+		).join(", ");
+
 	const worker: {
 		[key: string]: {
 			formats: string;
-			icon: typeof Image;
+			icon: typeof ImageIcon;
 			title: string;
 			status: WorkerStatus;
 		};
@@ -34,43 +54,57 @@
 		const output: {
 			[key: string]: {
 				formats: string;
-				icon: typeof Image;
+				icon: typeof ImageIcon;
 				title: string;
 				status: WorkerStatus;
 			};
 		} = {
 			Images: {
-				formats: getSupportedFormats("imagemagick"),
-				icon: Image,
+				formats: getImageFormats(),
+				icon: ImageIcon,
 				title: m["upload.cards.images"](),
-				status:
-					converters.find((c) => c.name === "imagemagick")?.status ||
-					"not-ready",
+				status: categoryStatus("image"),
 			},
 			Audio: {
 				formats: getSupportedFormats("ffmpeg"),
-				icon: AudioLines,
+				icon: AudioLinesIcon,
 				title: m["upload.cards.audio"](),
-				status:
-					converters.find((c) => c.name === "ffmpeg")?.status ||
-					"not-ready",
+				status: categoryStatus("audio") || "idle",
 			},
 			Documents: {
 				formats: getSupportedFormats("pandoc"),
-				icon: BookText,
+				icon: BookTextIcon,
 				title: m["upload.cards.documents"](),
-				status:
-					converters.find((c) => c.name === "pandoc")?.status ||
-					"not-ready",
+				status: categoryStatus("doc") || "idle",
 			},
 		};
 
 		if (!DISABLE_ALL_EXTERNAL_REQUESTS) {
+			const formats = Array.from(
+				new Set([
+					...getSupportedFormats("vertd").split(", "),
+					...getSupportedFormats("mediabunny").split(", "),
+				]),
+			)
+				.filter((f) => f !== "none")
+				.join(", ");
+
+			const mediabunnyAvailable = converters
+				.find((c) => c.name === "mediabunny")
+				?.isAvailable();
+			const vertdReady = $vertdLoaded === true;
+			const videoStatus =
+				vertdReady && mediabunnyAvailable
+					? "ready"
+					: vertdReady || mediabunnyAvailable
+						? "partially-ready"
+						: "error";
+
 			output.Video = {
-				formats: getSupportedFormats("vertd"),
-				icon: Film,
+				formats,
+				icon: FilmIcon,
 				title: m["upload.cards.video"](),
-				status: $vertdLoaded === true ? "ready" : "not-ready", // not using converter.status for this
+				status: videoStatus as WorkerStatus,
 			};
 		}
 
@@ -99,10 +133,16 @@
 		switch (status) {
 			case "downloading":
 				return m["upload.cards.status.downloading"]();
+			case "initializing":
+				return m["upload.cards.status.initializing"]();
+			case "partially-ready":
+				return m["upload.cards.status.partially_ready"]();
 			case "ready":
 				return m["upload.cards.status.ready"]();
+			case "idle":
+				return m["upload.cards.status.not_initialized"]();
 			default:
-				// "not-ready", "error" and other statuses (somehow)
+				// "error" and other statuses (somehow)
 				return m["upload.cards.status.not_ready"]();
 		}
 	};
@@ -130,25 +170,25 @@
 	});
 </script>
 
-<div class="max-w-6xl w-full mx-auto px-6 md:px-8">
+<div class="mx-auto w-full max-w-6xl px-6 md:px-8">
 	<div class="flex items-center justify-center pb-10 md:py-16">
 		<div
-			class="flex items-center h-auto gap-12 md:gap-24 md:flex-row flex-col"
+			class="flex h-auto flex-col items-center gap-12 md:flex-row md:gap-24"
 		>
-			<div class="flex-grow w-full text-center md:text-left">
+			<div class="w-full flex-grow text-center md:text-left">
 				<h1
-					class="text-4xl px-12 md:p-0 md:text-6xl flex-wrap tracking-tight leading-tight md:leading-[72px] mb-4 md:mb-6"
+					class="mb-4 flex-wrap px-12 text-4xl leading-tight tracking-tight md:mb-6 md:p-0 md:text-6xl md:leading-[72px]"
 				>
 					{m["upload.title"]()}
 				</h1>
 				<p
-					class="font-normal px-5 md:p-0 text-lg md:text-xl text-black text-muted dynadark:text-muted"
+					class="px-5 text-lg font-normal text-black text-muted dynadark:text-muted md:p-0 md:text-xl"
 				>
 					{m["upload.subtitle"]()}
 				</p>
 			</div>
-			<div class="flex-grow w-full h-72">
-				<Uploader class="w-full h-full" />
+			<div class="h-72 w-full flex-grow">
+				<Uploader class="h-full w-full" />
 			</div>
 		</div>
 	</div>
@@ -158,11 +198,11 @@
 	<div class="mt-10 md:mt-16">
 		<h2 class="text-center text-4xl">{m["upload.cards.title"]()}</h2>
 
-		<div class="flex gap-4 mt-8 md:flex-row flex-col">
+		<div class="mt-8 flex flex-col gap-4 md:flex-row">
 			{#if browser}
-				{#each Object.entries(worker) as [key, s], i}
+				{#each Object.entries(worker) as [key, s], i (key)}
 					{@const Icon = s.icon}
-					<div class="file-category-card w-full flex flex-col gap-4">
+					<div class="file-category-card flex w-full flex-col gap-4">
 						<div class="file-category-card-inner">
 							<div
 								class={clsx("icon-container", {
@@ -178,7 +218,7 @@
 						</div>
 
 						<div
-							class="file-category-card-content flex-grow relative"
+							class="file-category-card-content relative flex-grow"
 						>
 							<OverlayScrollbarsComponent
 								options={{
@@ -190,14 +230,14 @@
 								defer
 							>
 								<div
-									class="flex flex-col gap-4 h-[12.25rem] relative"
+									class="relative flex h-[12.25rem] flex-col gap-4"
 									bind:this={scrollContainers[i]}
 								>
 									{#if key === "Video"}
 										<p
-											class="flex tems-center justify-center gap-2"
+											class="tems-center flex justify-center gap-2"
 										>
-											<Check size="20" />
+											<CheckIcon size="20" />
 											<Tooltip
 												text={m[
 													"upload.tooltip.video_server_processing"
@@ -214,7 +254,7 @@
 														]()}
 													</a>
 													<span
-														class="text-red-500 -ml-0.5"
+														class="-ml-0.5 text-red-500"
 														>*</span
 													>
 												</span>
@@ -222,21 +262,23 @@
 										</p>
 									{:else}
 										<p
-											class="flex tems-center justify-center gap-2"
+											class="tems-center flex justify-center gap-2"
 										>
-											<Check size="20" />
+											<CheckIcon size="20" />
 											{m[
 												"upload.cards.local_supported"
 											]()}
 										</p>
 									{/if}
 									<p>
-										{@html sanitize(m["upload.cards.status.text"]({
-											status: getStatusText(s.status),
-										}))}
+										{@html sanitize(
+											m["upload.cards.status.text"]({
+												status: getStatusText(s.status),
+											}),
+										)}
 									</p>
 									<div
-										class="flex flex-col items-center relative"
+										class="relative flex flex-col items-center"
 									>
 										<b
 											>{m[
@@ -244,16 +286,16 @@
 											]()}&nbsp;</b
 										>
 										<p
-											class="flex flex-wrap justify-center leading-tight px-2"
+											class="flex flex-wrap justify-center px-2 leading-tight"
 										>
-											{#each s.formats.split(", ") as format, index}
+											{#each s.formats.split(", ") as format, index (format)}
 												{@const isPartial =
 													format.endsWith("*")}
 												{@const formatName = isPartial
 													? format.slice(0, -1)
 													: format}
 												<span
-													class="text-sm font-normal flex items-center relative"
+													class="relative flex items-center text-sm font-normal"
 												>
 													{#if isPartial}
 														<Tooltip
@@ -275,14 +317,15 @@
 												</span>
 											{/each}
 										</p>
+										<p><br /></p>
 									</div>
 								</div>
 							</OverlayScrollbarsComponent>
-							<!-- blur at bottom if scrollable - positioned relative to the card container -->
+							<!-- bottom blur if scrollable -->
 							{#if showBlur[i]}
 								<div
-									class="absolute left-0 bottom-0 w-full h-10 pointer-events-none"
-									style={`background: linear-gradient(to top, var(--bg-panel), transparent 100%);`}
+									class="pointer-events-none absolute bottom-0 left-0 h-10 w-full"
+									style="background: linear-gradient(to top, var(--bg-panel), transparent 65%);"
 								></div>
 							{/if}
 						</div>
@@ -295,11 +338,11 @@
 
 <style lang="postcss">
 	.file-category-card {
-		@apply bg-panel rounded-2xl p-5 shadow-panel relative;
+		@apply relative rounded-2xl bg-panel p-5 shadow-panel;
 	}
 
 	.file-category-card p {
-		@apply font-normal text-center text-sm;
+		@apply text-center text-sm font-normal;
 	}
 
 	.file-category-card-inner {
@@ -307,10 +350,10 @@
 	}
 
 	.file-category-card-content {
-		@apply flex flex-col text-center justify-between;
+		@apply flex flex-col justify-between text-center;
 	}
 
 	.icon-container {
-		@apply p-2 rounded-full text-on-accent;
+		@apply rounded-full p-2 text-on-accent;
 	}
 </style>
